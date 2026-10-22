@@ -1,0 +1,47 @@
+\documentclass[10pt]{article}
+\usepackage[letterpaper,margin=0.5in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}\renewcommand\ttdefault{pcr}
+\usepackage{graphicx,enumitem,titlesec,xcolor}
+\usepackage[hidelinks]{hyperref}
+\titleformat{\section}{\normalsize\bfseries\color[HTML]{1F3A5F}}{\thesection.}{0.4em}{}
+\titlespacing*{\section}{0pt}{3pt}{0pt}
+\setlist{nosep,leftmargin=1.2em}
+\setlength{\parindent}{0pt}\setlength{\parskip}{2pt}
+\pagestyle{empty}
+\begin{document}
+\begin{center}
+{\large\bfseries CAPE: Smarter Cache Eviction for LLM Serving in vLLM}\\[1pt]
+Wesley Marizane \quad$\cdot$\quad COMP 7116 Advanced Database Systems, Fall 2026 \quad$\cdot$\quad Project Proposal (Theme 5: LLM Serving \& KV-Cache Management)
+\end{center}
+\vspace{-4pt}
+\section{Problem}
+Before an LLM can answer, it must first process the whole prompt (\emph{prefill}). The result of that work is stored in GPU memory as small chunks called \emph{KV blocks}. Many prompts start the same way (same system prompt, same document, earlier chat turns), so vLLM, a popular LLM serving system~[1], \emph{caches} these blocks and reuses them instead of recomputing. When GPU memory fills up, vLLM must throw some blocks away. Today it uses LRU: it throws away the block that was used least recently.
+\textbf{My project: replace vLLM's LRU rule with a smarter rule that keeps the blocks that are most expensive to lose, and measure whether users get their first word of the answer faster.}
+\section{Why it matters \& why it is hard}
+Every block thrown away and later needed again must be recomputed, which delays the response. LRU treats all blocks as equal, but they are not:
+(1)~\emph{some blocks cost more to rebuild}---blocks deep inside a long prompt are more expensive to recompute than blocks at the start;
+(2)~\emph{blocks only work as a chain}---a block is useful only if every block before it is also cached, so removing one from the middle makes the rest useless;
+(3)~\emph{one-time content pushes out popular content}---a long document used once can evict a short system prompt that thousands of requests share.
+It is hard because LRU is already a good guess for this workload (a 2026 study found 14 classic cache rules barely beat it~[2]), because the rule runs inside vLLM's scheduler, where it must be fast, and because the benefit only appears when memory is actually full.
+\section{Approach}
+\begin{itemize}
+\item \textbf{The rule (CAPE).} Give each cached block a score: \emph{how often it is reused} $\times$ \emph{how costly it is to rebuild}, plus an ``age'' term so old blocks eventually leave (a classic web-cache idea, GreedyDual-Size-Frequency~[3]). When space is needed, remove the lowest-scoring block, but only one at the \emph{end} of a chain, so chains stay usable.
+\item \textbf{Step 1, simulator.} A small program replays real request logs and counts how much work each rule saves. It is fast and already built (Fig.~1).
+\item \textbf{Step 2, real system.} Add the rule to vLLM's block manager (\texttt{vllm/v1/core}), keeping LRU as the comparison.
+\item \textbf{Step 3, real GPUs.} Replay the same logs against vLLM on the university cluster (RTX 5000, RTX 6000, H100; different memory sizes give different levels of pressure) with a mid-size open model (Llama-3.1-8B class).
+\item \textbf{Data.} Public request logs from Mooncake, a production LLM service (chat and AI-agent traffic)~[4], plus a synthetic mix of shared prompts and documents.
+\end{itemize}
+\vspace{-2pt}
+\begin{center}\includegraphics[width=0.56\linewidth]{prelim.png}\\[-2pt]
+{\footnotesize\textbf{Fig.~1 (first results, simulation).} Share of prompt-processing work saved by the cache, for different cache sizes. Higher is better. CAPE (orange) beats LRU (blue) at every size, e.g., at 4096 blocks: 7.1\%$\to$12.6\% on chat, 31.2\%$\to$36.1\% on agents. Belady (grey) is a perfect-knowledge reference. Simplified: requests replayed one at a time.}\end{center}
+\vspace{-4pt}
+\section{Success criteria}
+\textbf{Main measure:} time to first token (TTFT, how long until the answer starts). \textbf{Also:} share of work saved, cache hit rate, requests per second, and how long the rule itself takes to run. \textbf{Compared against:} vLLM's LRU (the baseline), no caching at all (worst case), and the perfect-knowledge Belady rule in the simulator (near-best reference). \textbf{Success means:} on real GPUs with full memory, CAPE gives at least 10\% lower average TTFT \emph{or} saves at least 15\% more work than LRU on at least one workload, never makes any workload more than 1\% worse, and adds less than 1\% overhead.
+\section{Plan \& risks}
+\textbf{W1 (10/12):} set up vLLM on the cluster; measure LRU. \textbf{W2 (10/19):} finish simulator experiments, tune the rule. \textbf{W3 (10/26):} build CAPE into vLLM; test it. \textbf{W4 (11/2):} real-GPU experiments; milestone report 11/5. \textbf{W5 (11/9):} extra tests (which part of the rule matters, speed of the rule). \textbf{11/16--24:} buffer, final talk.
+\textbf{Biggest risk:} vLLM's code is complex, so building the rule into it may take longer than planned. \textbf{Fallback:} measure real prompt-processing times on each GPU, feed them into the simulator, and report those results next to real LRU measurements. If CAPE does not win, the project explains \emph{when} a smarter rule helps and when LRU is enough.
+
+\vspace{3pt}
+{\footnotesize\textbf{References.} [1] Kwon et al., vLLM/PagedAttention, SOSP'23. [2] Liu, Yu, Yang, \emph{When Fancy Eviction Fails}, arXiv:2609.28870, 2026. [3] Cherkasova, GDSF, HP Labs, 1998. [4] Qin et al., Mooncake, FAST'25. \textbf{AI use:} Claude (Anthropic) helped draft this proposal and the simulator; I reviewed the content and am responsible for it.\par}
+\end{document}
