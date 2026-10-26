@@ -1,7 +1,8 @@
-import json, matplotlib
+import json, os, matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-R = json.load(open("results.json"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+R = json.load(open(os.path.join(HERE, "results.json")))
 pol = [("lru","LRU (vLLM default)","#2a78d6","-","o"),("gd","Cost-only GD","#1baf7a","-","s"),
        ("cape","CAPE (cost×freq, leaf-only)","#eb6834","-","D"),("belady","Belady (oracle ref.)","#8a8985","--","")]
 plt.rcParams.update({"font.size":12,"font.family":"DejaVu Sans"})
@@ -16,4 +17,4 @@ for ax,(tr,title) in zip(axs,[("conversation_trace","Mooncake conversation trace
     ax.spines["left"].set_color("#b5b4ae"); ax.spines["bottom"].set_color("#b5b4ae"); ax.tick_params(colors="#52514e")
 axs[0].set_ylabel("prefill compute saved (%)",color="#52514e")
 h,l=axs[0].get_legend_handles_labels(); fig.legend(h,l,loc="upper center",ncol=4,frameon=False,fontsize=11)
-fig.tight_layout(rect=(0,0,1,0.9)); fig.savefig("prelim.png",dpi=200,facecolor="white")
+fig.tight_layout(rect=(0,0,1,0.9)); fig.savefig(os.path.join(HERE, "prelim.png"),dpi=200,facecolor="white")

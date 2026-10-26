@@ -2,8 +2,9 @@
 Replays Mooncake traces (hash_ids = prefix-chained 512-token blocks) sequentially.
 Hit = longest leading run of hash_ids resident in cache.
 Metrics: token hit rate, compute-saved ratio (FLOP-weighted, attention grows with position)."""
-import json, sys, heapq
+import json, sys, heapq, os
 from collections import OrderedDict, defaultdict
+HERE = os.path.dirname(os.path.abspath(__file__))
 BS = 512
 K = 30000.0  # ctx length where attention FLOPs ~= linear FLOPs (Llama-3-8B-like)
 
@@ -102,4 +103,4 @@ if __name__ == "__main__":
                 row[pol + "_tok"] = th; row[pol + "_cmp"] = ch
             print(json.dumps({k: (round(v,4) if isinstance(v,float) else v) for k,v in row.items()}), flush=True)
             out.append(row)
-    json.dump(out, open("/home/claude/sim/results.json", "w"), indent=1)
+    json.dump(out, open(os.path.join(HERE, "results.json"), "w"), indent=1)
