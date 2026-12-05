@@ -53,8 +53,10 @@ def run(reqs, cap, policy, nxt=None):
                         if v in cache and cache[v] == -negnu: break
                     del cache[v]
                 cache[b] = nu; heapq.heappush(heap, (-nu, b))
-    else:  # gdsf-style: H = L + f*cost (or cost only), leaf-only eviction
-        use_f = policy == "cape"
+    else:  # gdsf-style: H = L + f*cost, leaf-only eviction; gd/freq/noleaf are ablations
+        use_f = policy != "gd"          # gd: cost only
+        use_c = policy != "freq"        # freq: frequency only
+        leaf = policy != "noleaf"       # noleaf: may evict blocks with cached children
         H = {}; freq = defaultdict(int); cst = {}; parent = {}; nchild = defaultdict(int)
         heap = []; L = 0.0; ver = defaultdict(int)
         def push(b): ver[b] += 1; heapq.heappush(heap, (H[b], ver[b], b))
@@ -69,14 +71,14 @@ def run(reqs, cap, policy, nxt=None):
                 if b not in H:
                     while len(H) >= cap:
                         hv, vv, v = heapq.heappop(heap)
-                        if v not in H or vv != ver[v] or nchild[v] > 0 or v in h: continue
-                        L = hv; del H[v]
+                        if v not in H or vv != ver[v] or (leaf and nchild[v] > 0) or v in h: continue
+                        L = max(L, hv); del H[v]  # GDSF clock never moves back
                         p = parent.pop(v, None)
                         if p is not None:
                             nchild[p] -= 1
                             if nchild[p] == 0 and p in H: push(p)
                     if i > 0: parent[b] = h[i-1]; nchild[h[i-1]] += 1
-                    cst[b] = bcost(i, toks[i])
+                    cst[b] = bcost(i, toks[i]) if use_c else 1.0
                 H[b] = L + (freq[b] if use_f else 1) * cst[b]
                 push(b)
     return hit_t / tot_t, hit_c / tot_c
@@ -98,7 +100,7 @@ if __name__ == "__main__":
         print(path, "requests", len(reqs), "unique blocks", uniq, flush=True)
         for cap in [256, 512, 1024, 2048, 4096, 8192]:
             row = {"trace": path.split("/")[-1].replace(".jsonl",""), "cap": cap}
-            for pol in ["lru", "gd", "cape", "belady"]:
+            for pol in ["lru", "gd", "freq", "noleaf", "cape", "belady"]:
                 th, ch = run(reqs, cap, pol, nxt)
                 row[pol + "_tok"] = th; row[pol + "_cmp"] = ch
             print(json.dumps({k: (round(v,4) if isinstance(v,float) else v) for k,v in row.items()}), flush=True)

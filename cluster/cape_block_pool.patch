@@ -1,0 +1,231 @@
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import heapq
++import os
+ from collections.abc import Iterable, Sequence
+ from typing import Any
+ 
+@@ -29,7 +31,15 @@
+ 
+ logger = init_logger(__name__)
+ 
++# CAPE (cost-aware prefix-cache eviction). VLLM_CAPE_POLICY=cape gives each free cached
++# block a GreedyDual-Size-Frequency score H = L + f * c and evicts the lowest-scoring leaf
++# (a block with no cached child), so cached prefix chains stay usable. f = requests that
++# used the block's hash, c = its recompute cost, which grows with position because of
++# attention, L = aging clock. gd (cost only), freq (frequency only) and noleaf (no leaf
++# rule) are ablations. Unset or "lru" keeps vLLM's stock LRU free queue.
++CAPE_POLICIES = ("cape", "gd", "freq", "noleaf")
+ 
++
+ class BlockHashToBlockMap:
+     """
+     Cache of blocks that are used for prefix caching. It caches blocks
+@@ -179,7 +189,127 @@
+         self.kv_event_queue: list[KVCacheEvent] = []
+ 
+         self.metrics_collector = metrics_collector
++
++        self.cape_policy = os.environ.get("VLLM_CAPE_POLICY", "lru")
++        assert self.cape_policy in ("lru",) + CAPE_POLICIES, self.cape_policy
++        self.cape = enable_caching and self.cape_policy != "lru"
++        if self.cape:
++            self._cape_init()
++            logger.info(
++                "CAPE eviction policy %s (K=%.0f)", self.cape_policy, self._cape_k
++            )
++
++    def _cape_init(self) -> None:
++        n = self.num_gpu_blocks
++        self._cape_k = float(os.environ.get("VLLM_CAPE_K", "35000"))
++        self._cape_use_f = self.cape_policy != "gd"
++        self._cape_use_c = self.cape_policy != "freq"
++        self._cape_leaf = self.cape_policy != "noleaf"
++        self._cape_L = 0.0  # never decreases
++        # Reuse count per block hash, kept after eviction (as in the simulator).
++        self._cape_freq: dict[BlockHashWithGroupId, int] = {}
++        self._cape_cost = [1.0] * n
++        self._cape_H = [0.0] * n
++        self._cape_ver = [0] * n  # heap entries with an older version are stale
++        self._cape_parent: list[KVCacheBlock | None] = [None] * n
++        self._cape_parent_hash: list[BlockHashWithGroupId | None] = [None] * n
++        self._cape_nchild = [0] * n
++        # (H, version, block_id) of free cached leaves, invalidated lazily.
++        self._cape_heap: list[tuple[float, int, int]] = []
++        # Free blocks without a hash; these are always taken before evicting.
++        self._cape_plain = [b for b in reversed(self.blocks) if not b.is_null]
++        self._cape_fallbacks = 0
++
++    def _cape_push(self, block_id: int) -> None:
++        self._cape_ver[block_id] += 1
++        heapq.heappush(
++            self._cape_heap,
++            (self._cape_H[block_id], self._cape_ver[block_id], block_id),
++        )
++
++    def _cape_on_cached(
++        self, blk: KVCacheBlock, blocks: list[KVCacheBlock], idx: int, block_size: int
++    ) -> None:
++        """Record a newly cached block: its use, its cost and its parent."""
++        bid = blk.block_id
++        h = blk.block_hash
++        assert h is not None
++        self._cape_freq[h] = self._cape_freq.get(h, 0) + 1
++        t = block_size
++        self._cape_cost[bid] = (
++            t * (1.0 + (t * idx + t / 2) / self._cape_k) if self._cape_use_c else 1.0
++        )
++        parent = blocks[idx - 1] if idx > 0 else None
++        if parent is not None and not parent.is_null and parent.block_hash is not None:
++            self._cape_parent[bid] = parent
++            self._cape_parent_hash[bid] = parent.block_hash
++            self._cape_nchild[parent.block_id] += 1
++
++    def _cape_on_free(self, block: KVCacheBlock) -> None:
++        """Score a block that just became free; queue it if it may be evicted."""
++        bid = block.block_id
++        if block.block_hash is None:
++            self._cape_plain.append(block)
++            return
++        f = self._cape_freq.get(block.block_hash, 1) if self._cape_use_f else 1
++        self._cape_H[bid] = self._cape_L + f * self._cape_cost[bid]
++        if not (self._cape_leaf and self._cape_nchild[bid] > 0):
++            self._cape_push(bid)
++
++    def _cape_on_evicted(self, block: KVCacheBlock) -> None:
++        """Unlink an evicted block from its parent; the parent may become a leaf."""
++        bid = block.block_id
++        self._cape_ver[bid] += 1
++        parent = self._cape_parent[bid]
++        # The hash check skips a parent that was itself evicted and reused meanwhile.
++        if parent is not None and parent.block_hash == self._cape_parent_hash[bid]:
++            pid = parent.block_id
++            if self._cape_nchild[pid] > 0:
++                self._cape_nchild[pid] -= 1
++            if (
++                self._cape_leaf
++                and self._cape_nchild[pid] == 0
++                and parent.ref_cnt == 0
++                and parent.prev_free_block is not None  # in the free queue
++            ):
++                self._cape_push(pid)
++        self._cape_parent[bid] = self._cape_parent_hash[bid] = None
++        self._cape_nchild[bid] = 0
+ 
++    def _cape_pop_free(self) -> KVCacheBlock:
++        """Take one free block: an uncached one if any, else the lowest-H leaf."""
++        queue = self.free_block_queue
++        while self._cape_plain:
++            block = self._cape_plain.pop()
++            if (
++                block.ref_cnt == 0
++                and block.block_hash is None
++                and block.prev_free_block is not None
++            ):
++                queue.remove(block)
++                return block
++        heap = self._cape_heap
++        while heap:
++            h, ver, bid = heapq.heappop(heap)
++            block = self.blocks[bid]
++            if (
++                ver != self._cape_ver[bid]
++                or block.ref_cnt != 0
++                or block.block_hash is None
++                or block.prev_free_block is None
++                or (self._cape_leaf and self._cape_nchild[bid] > 0)
++            ):
++                continue
++            self._cape_L = max(self._cape_L, h)
++            queue.remove(block)
++            return block
++        # Only free non-leaves are left (their children are held by running
++        # requests through a duplicate parent block): fall back to LRU order.
++        self._cape_fallbacks += 1
++        if self._cape_fallbacks == 1 or self._cape_fallbacks % 10000 == 0:
++            logger.warning("CAPE fell back to LRU %d times", self._cape_fallbacks)
++        return queue.popleft()
++
+     def get_cached_block(
+         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+     ) -> list[KVCacheBlock] | None:
+@@ -269,6 +399,8 @@
+             )
+             blk.block_hash = block_hash_with_group_id
+             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
++            if self.cape:
++                self._cape_on_cached(blk, blocks, num_cached_blocks + i, block_size)
+             if new_hashes is not None:
+                 new_hashes.append(maybe_convert_block_hash(block_hash))
+ 
+@@ -331,8 +463,21 @@
+         if num_blocks > self.get_num_free_blocks():
+             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+ 
+-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
++        if self.cape:
++            ret: list[KVCacheBlock] = []
++            for _ in range(num_blocks):
++                block = self._cape_pop_free()
++                # Evict before the next pick, so the victim's parent can become a leaf.
++                self._maybe_evict_cached_block(block)
++                assert block.ref_cnt == 0
++                block.ref_cnt += 1
++                if self.metrics_collector:
++                    self.metrics_collector.on_block_allocated(block)
++                ret.append(block)
++            return ret
+ 
++        ret = self.free_block_queue.popleft_n(num_blocks)
++
+         # In order to only iterate the list once, we duplicated code a bit
+         if self.enable_caching:
+             for block in ret:
+@@ -375,6 +520,8 @@
+             return False
+ 
+         block.reset_hash()
++        if self.cape:
++            self._cape_on_evicted(block)
+ 
+         if self.enable_kv_cache_events:
+             # FIXME (Chen): Not sure whether we should return `hash_value`
+@@ -402,6 +549,11 @@
+             # candidate), so remove it.
+             if block.ref_cnt == 0 and not block.is_null:
+                 self.free_block_queue.remove(block)
++                if self.cape:
++                    self._cape_ver[block.block_id] += 1
++            if self.cape and block.block_hash is not None:
++                h = block.block_hash
++                self._cape_freq[h] = self._cape_freq.get(h, 0) + 1
+             block.ref_cnt += 1
+             if self.metrics_collector:
+                 self.metrics_collector.on_block_accessed(block)
+@@ -418,9 +570,11 @@
+         blocks_list = list(ordered_blocks)
+         for block in blocks_list:
+             block.ref_cnt -= 1
+-        self.free_block_queue.append_n(
+-            [block for block in blocks_list if block.ref_cnt == 0 and not block.is_null]
+-        )
++        freed = [b for b in blocks_list if b.ref_cnt == 0 and not b.is_null]
++        self.free_block_queue.append_n(freed)
++        if self.cape:
++            for block in freed:
++                self._cape_on_free(block)
+ 
+     def evict_blocks(self, block_ids: set[int]) -> None:
+         """evict blocks from the prefix cache by their block IDs.
+@@ -468,6 +622,8 @@
+ 
+         if self.metrics_collector:
+             self.metrics_collector.reset()
++        if self.cape:
++            self._cape_init()
+ 
+         logger.info("Successfully reset prefix cache")
+ 
