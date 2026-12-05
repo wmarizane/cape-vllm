@@ -3,3 +3,7 @@ data/
 CLAUDE.md
 CAPE deck - backup before notes edit.pptx
 __pycache__/
+proposal/
+# report: keep only the figure scripts and run data (README needs them)
+report/*
+!report/figures/

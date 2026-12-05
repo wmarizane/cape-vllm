@@ -19,7 +19,7 @@ Headline result, chat trace at 7.5× slowdown, 4 runs per policy:
 | prefill work saved | 3.4% | 5.8% (+71%) |
 | mean TTFT | 9.61 s | 8.57 s (−10.9%, p = 0.014) |
 
-The report is `report/report.tex`. The talk slides are `CAPE Cost-Aware Prefix-Cache Eviction for vLLM.pptx`.
+The report is submitted separately. The talk slides are `CAPE Cost-Aware Prefix-Cache Eviction for vLLM.pptx`.
 
 ## Layout
 
